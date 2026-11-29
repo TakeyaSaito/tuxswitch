@@ -24,6 +24,39 @@ libraries.
 
 ![TuxSwitch: a learned Tartarus layout, mapped keys glowing, a key held down](docs/screenshot.png)
 
+## What's new in 2.2
+
+- **Any key can change the DPI.** New actions for a key's output — `dpi_up()`,
+  `dpi_down()`, `dpi(800)` to jump to a value, and `dpi_hold(400)` for a sniper
+  button (that DPI while held, then back) — from the **DPI** section of the key
+  panel. They work from any device, keypad or keyboard included, and change
+  every connected openrazer mouse.
+- **A Naga Chroma's DPI buttons are remappable.** Left unmapped they step the
+  DPI as before (their tiles say `DPI ↑`/`DPI ↓`); map them to anything else
+  and that wins.
+- **DPI steps per mouse.** Set in the key panel's DPI section (default 800,
+  1800, 4500, 9000, 16000), saved in `devices.json` beside `config.txt`.
+- **The new DPI on screen.** Each change shows the new DPI in Plasma's
+  on-screen display (the volume popup), or as a notification on other
+  desktops; a checkbox in the same DPI section turns it off.
+
+## What's new in 2.1
+
+- **The scroll wheel and its tilt can be mapped.** Tilt left/right and wheel
+  up/down are trigger keys like any other: learn them into a layout, or capture
+  them with **Record input**. A tilt counts as held for as long as it is tilted,
+  so repeat-while-held, toggle and turbo work on it; each wheel notch is a
+  single tap. In presets they are `TILT_LEFT`, `TILT_RIGHT`, `WHEEL_UP` and
+  `WHEEL_DOWN` (triggers only — they can't be sent).
+- **Razer mice via openrazer.** In its normal mode a Razer Naga's firmware sends
+  a tilt as ordinary up/down scrolling, so it can't be told from the wheel. While
+  a preset maps the wheel or tilt, the engine switches the mouse into openrazer's
+  driver mode, where the tilt is reported as its own sideways scroll, and back
+  to normal mode afterwards. The DPI buttons keep changing the DPI meanwhile.
+  See [Notes](#notes).
+- Input Remapper presets with wheel or tilt triggers now import them instead of
+  leaving them out.
+
 ## What's new in 2.0
 
 2.0 is a different program under the hood, and has a new name to match.
@@ -221,9 +254,15 @@ preset — click one to jump to its rules.
 - **Learn layout…** builds the layout: press every key on the device once. Each
   key appears as you press it, in order, so going row by row gives the right
   grid; set the number of columns to match. Remapping is paused meanwhile. On a
-  mouse the pointer keeps working — only its buttons are learned.
+  mouse the pointer keeps working — only its buttons are learned, plus the
+  wheel and tilt directions you scroll or tilt.
 - **Arrange** lets you drag keys into place (they snap to half-key steps);
   right-click a key to rename its label, make it wider or taller, or remove it.
+- The key panel's **DPI** section also holds the DPI steps that DPI up/down
+  step through — for the mouse on show, or on any other device for the
+  connected openrazer mouse it names — and whether each change is shown on
+  screen. Both are kept in `devices.json` beside `config.txt`; the
+  engine is sent the steps with every preset it applies.
 - Layouts are saved per device in `layouts/` beside `config.txt`. A device
   without one shows just its mapped keys until you learn it.
 - Keys mapped in the preset but not in the layout, and key combinations, are
@@ -277,7 +316,8 @@ The same syntax Input Remapper uses, so macros written for it keep working:
 `hold` (no argument, a key, or a macro to loop), `hold_keys`, `modify`, `toggle`,
 `event`, `set`/`add`/`if_eq` with `$variables` (shared by every macro, as in
 Input Remapper), `if_tap`, `if_single`, `parallel`, `mouse`, `mouse_xy` and
-`wheel`, plus the old one-letter forms (`k`, `w`, `h`, …). A plain output is a
+`wheel`, plus TuxSwitch's own `dpi_up()`, `dpi_down()`, `dpi(value)` and
+`dpi_hold(value)` for openrazer mice, plus the old one-letter forms (`k`, `w`, `h`, …). A plain output is a
 key or a `+` combination held for as long as the input is; `disable` swallows
 the key. `if_numlock`, `if_capslock` and `mod_tap` are not supported yet, and
 inputs are keys and buttons only — no analog axes for now.
@@ -380,6 +420,30 @@ A preset file looks like this:
   down, and releases everything it holds before letting a device go.
 - **Saving a preset needs no restart.** The switcher reads a preset each time it
   applies one, and the window re-applies the preset in use when you save it.
+- **Wheel and tilt triggers.** A mapped wheel direction or tilt no longer
+  scrolls; directions left unmapped scroll as normal. A held tilt is released
+  once its repeats stop, so its release lands a fraction of a second after you
+  let go (the repeat delay openrazer reports, 250 ms by default, plus a little).
+  On mice without openrazer the tilt usually arrives as sideways scroll already.
+- **DPI actions** change every openrazer mouse that's connected, and do nothing
+  (with a note in the engine log) when there is none. DPI set this way isn't
+  stored on the mouse, which starts from its own default after a replug. The
+  new DPI is shown by a small helper the auto-switch service runs
+  (`remap-engine.py watch-dpi --notify`), as the engine itself can't reach the
+  desktop. It uses Plasma's on-screen display, because Plasma refuses a quick
+  burst of notifications as spam; elsewhere it falls back to a notification.
+  `notifications=0` in `settings.conf` turns it off along with the rest.
+- **Razer driver mode.** For a mouse driven by openrazer, the engine writes
+  `device_mode` (driver mode) while the active preset maps the wheel or tilt,
+  and while the window is learning or recording from that mouse, and restores
+  normal mode when the preset changes, remapping is paused or the engine stops.
+  Meanwhile an unmapped tilt scrolls sideways rather than up/down. Driver mode
+  also stops the firmware handling the DPI buttons (they would arrive as
+  back/forward mouse buttons), so on a Naga Chroma the engine steps the DPI
+  itself — through its DPI steps, stopping at either end — unless the
+  preset maps those buttons. If the
+  engine is killed outright, unplugging the mouse restores normal mode. Only a
+  mouse the engine switched is switched back.
 - **The GUI writes `config.txt.bak`** before every save, and timestamped copies of
   presets to `preset-backups/` before changing them.
 

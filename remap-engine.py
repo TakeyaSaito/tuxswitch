@@ -46,7 +46,7 @@ except ImportError:  # the client half still works for `check` and `import`
     ecodes = None
 
 APP_NAME = "tuxswitch"
-VERSION = "2.0.3"
+VERSION = "2.2.0"
 PRESET_FORMAT = "tuxswitch-preset"
 # Written before the rename to TuxSwitch; read the same, rewritten on save.
 LEGACY_FORMATS = {"saitos-autoswitcher-preset"}
@@ -64,6 +64,79 @@ ALLOW_VIRTUAL = False
 
 EV_SYN, EV_KEY, EV_REL = 0, 1, 2
 MOUSE_BUTTONS = range(0x110, 0x118)  # BTN_LEFT .. BTN_TASK
+REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES = 0x06, 0x08, 0x0b, 0x0c
+
+# The wheel and its tilt have no key codes: they arrive as scroll events. These
+# stand in for them as trigger keys, numbered past the last real key code
+# (KEY_MAX is 0x2ff) so they can never be mistaken for one. They are triggers
+# only — nothing can send them.
+TILT_LEFT, TILT_RIGHT, WHEEL_UP, WHEEL_DOWN = 0x300, 0x301, 0x302, 0x303
+SCROLL_NAMES = {"TILT_LEFT": TILT_LEFT, "TILT_RIGHT": TILT_RIGHT,
+                "WHEEL_UP": WHEEL_UP, "WHEEL_DOWN": WHEEL_DOWN}
+SCROLL_CODES = frozenset(SCROLL_NAMES.values())
+TILT_CODES = frozenset((TILT_LEFT, TILT_RIGHT))
+# A tilt is held for as long as its repeats keep coming; a wheel notch is a tap.
+SCROLL_TRIGGERS = {(REL_HWHEEL, 1): TILT_RIGHT, (REL_HWHEEL, -1): TILT_LEFT,
+                   (REL_WHEEL, 1): WHEEL_UP, (REL_WHEEL, -1): WHEEL_DOWN}
+HI_RES_OF = {REL_WHEEL_HI_RES: REL_WHEEL, REL_HWHEEL_HI_RES: REL_HWHEEL}
+# How long a tilt may go without a repeat before it counts as let go, when the
+# mouse doesn't say (openrazer mice do: see tilt_gaps()).
+TILT_FIRST_GAP = 0.40
+TILT_REPEAT_GAP = 0.15
+TILT_MARGIN = 0.06
+# openrazer's device_mode: in normal mode a Naga's firmware reports its tilt as
+# ordinary up/down scrolling; only in driver mode does the tilt reach the
+# driver as its own button, which openrazer turns into horizontal scroll.
+RAZER_NORMAL_MODE, RAZER_DRIVER_MODE = b"\x00\x00", b"\x03\x00"
+# In driver mode the firmware also stops handling the DPI buttons and reports
+# them as plain mouse buttons (browser back/forward). For the mice where that
+# is known — product id -> (DPI up, DPI down) — the engine does the stepping
+# itself, unless the preset maps those buttons.
+RAZER_VENDOR = 0x1532
+RAZER_DPI_BUTTONS = {0x0053: (0x114, 0x113)}   # Naga Chroma: BTN_EXTRA, BTN_SIDE
+DPI_STEPS = (800, 1800, 4500, 9000, 16000)   # unless devices.json sets a mouse's own
+DPI_MIN, DPI_MAX = 100, 50000
+# Per-device settings the engine can't read itself (it runs as root with the
+# home directory hidden), so its clients send them along: beside config.txt.
+DEVICES_FILE = "devices.json"
+
+
+def valid_dpi_steps(value):
+    """A list of DPI steps, sorted and de-duplicated, or None if unusable."""
+    if not isinstance(value, list) or not value:
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool)
+               and DPI_MIN <= v <= DPI_MAX for v in value):
+        return None
+    return tuple(sorted(set(value)))
+
+
+def read_devices_file(path):
+    """devices.json as a dict: {"dpi_notifications": bool,
+    "devices": {name: {"dpi_steps": [...]}}}. Missing or broken -> {}."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def dpi_steps_of(devices_data):
+    """{device name: [steps]} from devices.json's contents — what clients send."""
+    out = {}
+    for name, entry in (devices_data.get("devices") or {}).items():
+        steps = valid_dpi_steps((entry or {}).get("dpi_steps")) if isinstance(entry, dict) else None
+        if isinstance(name, str) and steps:
+            out[name] = list(steps)
+    return out
+
+
+def scroll_trigger(ev_code, value):
+    """The trigger code a scroll event stands for, or None. Hi-res events
+    count as their low-res partner."""
+    if not value:
+        return None
+    return SCROLL_TRIGGERS.get((HI_RES_OF.get(ev_code, ev_code), 1 if value > 0 else -1))
 
 
 def log(*parts):
@@ -100,10 +173,14 @@ def symbol_code(name):
     """evdev key code for a symbol name, or None."""
     if isinstance(name, int) and not isinstance(name, bool):
         name = str(name)             # key(1) means the 1 key, as in Input Remapper
-    if ecodes is None or not isinstance(name, str):
+    if not isinstance(name, str):
         return None
     text = name.strip()
     upper = text.upper()
+    if upper in SCROLL_NAMES:
+        return SCROLL_NAMES[upper]
+    if ecodes is None:
+        return None
     for candidate in (upper, f"KEY_{upper}", XKB_ALIASES.get(text.lower())):
         if not candidate or not candidate.startswith(("KEY_", "BTN_")):
             continue
@@ -114,6 +191,9 @@ def symbol_code(name):
 
 
 def code_name(code):
+    for name, scroll in SCROLL_NAMES.items():
+        if code == scroll:
+            return name
     if ecodes is None:
         return str(code)
     name = ecodes.KEY.get(code) or ecodes.BTN.get(code)
@@ -281,6 +361,10 @@ SIGNATURES = {
     "mouse": (["direction", "speed", "acceleration"], {"acceleration": 1}, None),
     "mouse_xy": (["x", "y", "acceleration"], {"x": 0, "y": 0, "acceleration": 1}, None),
     "wheel": (["direction", "speed"], {}, None),
+    "dpi_up": ([], {}, None),
+    "dpi_down": ([], {}, None),
+    "dpi": (["value"], {}, None),
+    "dpi_hold": (["value"], {}, None),
 }
 SYMBOL_PARAMS = {"key": "symbol", "key_down": "symbol", "key_up": "symbol",
                  "modify": "modifier"}
@@ -324,8 +408,11 @@ def is_number(value):
 def check_symbol(fn, value):
     if isinstance(value, Var):
         return
-    if symbol_code(value) is None:
+    code = symbol_code(value)
+    if code is None:
         raise MacroError(f"{fn}(): unknown key “{value}”")
+    if code in SCROLL_CODES:
+        raise MacroError(f"{fn}(): {code_name(code)} can only be a trigger, not sent")
 
 
 def validate(macro):
@@ -375,6 +462,13 @@ def validate(macro):
                 raise MacroError(f"{fn}(): direction must be up, down, left or right")
             if not is_number(bound["speed"]):
                 raise MacroError(f"{fn}(): speed “{bound['speed']}” is not a number")
+        elif fn in ("dpi", "dpi_hold"):
+            value = bound["value"]
+            if not isinstance(value, Var) and not (
+                    isinstance(value, int) and not isinstance(value, bool)
+                    and DPI_MIN <= value <= DPI_MAX):
+                raise MacroError(f"{fn}(): DPI must be a whole number from "
+                                 f"{DPI_MIN} to {DPI_MAX}, got “{value}”")
         elif fn == "parallel":
             for value in bound["macros"]:
                 if not isinstance(value, Macro):
@@ -402,6 +496,8 @@ def compile_output(text):
             code = symbol_code(part)
             if code is None:
                 raise MacroError(f"unknown key “{part.strip()}”")
+            if code in SCROLL_CODES:
+                raise MacroError(f"{code_name(code)} can only be a trigger, not sent")
             codes.append(code)
         return "keys", codes
     parser = Parser(text)
@@ -521,8 +617,9 @@ def collect_toggles(macro, out):
 class MacroRunner:
     """Runs one compiled macro. emit(type, code, value) writes an event."""
 
-    def __init__(self, macro, emit, variables, settings, listeners):
+    def __init__(self, macro, emit, variables, settings, listeners, dpi=None):
         self.macro = macro
+        self.dpi = dpi                 # DpiControl, for the dpi_*() actions
         self.emit = emit
         self.vars = variables
         self.key_pause = max(0, float(settings.get("key_pause_ms", 0))) / 1000
@@ -739,6 +836,35 @@ class MacroRunner:
         await asyncio.gather(self._axis(ecodes.REL_X, self.value(a["x"]), fraction),
                              self._axis(ecodes.REL_Y, self.value(a["y"]), fraction))
 
+    def dpi_value(self, a, fn):
+        value = self.value(a["value"])
+        if not isinstance(value, int) or not DPI_MIN <= value <= DPI_MAX:
+            raise MacroError(f"{fn}(): “{value}” is not a DPI")
+        return value
+
+    async def fn_dpi_up(self, _a, _call):
+        if self.dpi:
+            self.dpi.step(True)
+
+    async def fn_dpi_down(self, _a, _call):
+        if self.dpi:
+            self.dpi.step(False)
+
+    async def fn_dpi(self, a, _call):
+        value = self.dpi_value(a, "dpi")
+        if self.dpi:
+            self.dpi.set(value)
+
+    async def fn_dpi_hold(self, a, _call):
+        """Sniper: this DPI while the trigger is held, then back."""
+        value = self.dpi_value(a, "dpi_hold")
+        previous = self.dpi.set(value) if self.dpi else {}
+        try:
+            await self.state.released.wait()
+        finally:
+            if self.dpi:
+                self.dpi.restore(previous)
+
     async def fn_wheel(self, a, _call):
         low, high, sign = {
             "up": (ecodes.REL_WHEEL, ecodes.REL_WHEEL_HI_RES, 1),
@@ -855,6 +981,234 @@ def list_event_nodes():
     return sorted((str(p) for p in nodes), key=lambda p: int(re.sub(r"\D", "", p) or 0))
 
 
+def node_codes(device):
+    """Every trigger code an opened node can report: its keys, plus the scroll
+    triggers for the wheels it has."""
+    caps = device.capabilities()
+    codes = set(caps.get(EV_KEY, []))
+    rel = caps.get(EV_REL, [])
+    if REL_HWHEEL in rel:
+        codes |= {TILT_LEFT, TILT_RIGHT}
+    if REL_WHEEL in rel:
+        codes |= {WHEEL_UP, WHEEL_DOWN}
+    return codes
+
+
+def razer_dir(path):
+    """openrazer's sysfs directory for the HID interface behind an input node,
+    if that driver (with tilt support) has it."""
+    hid = Path("/sys/class/input") / Path(path).name / "device" / "device"
+    if (hid / "device_mode").exists() and (hid / "tilt_hwheel").exists():
+        return hid.resolve()
+    return None
+
+
+def razer_pointer_dirs(device_name):
+    """openrazer directories of `device_name`'s pointer interfaces — the ones
+    whose device_mode decides how the tilt is reported."""
+    dirs = set()
+    for path in list_event_nodes():
+        identity = node_identity(path)
+        if not identity or identity[0] != device_name:
+            continue
+        caps = Path("/sys/class/input") / Path(path).name / "device" / "capabilities" / "rel"
+        try:
+            rel = int(caps.read_text().split()[-1], 16)
+        except (OSError, ValueError, IndexError):
+            continue
+        hid = razer_dir(path)
+        if hid and rel & 1 and rel & (1 << REL_HWHEEL):
+            dirs.add(hid)
+    return dirs
+
+
+def tilt_gaps(path):
+    """(first, repeat): how long a held tilt goes quiet between repeats on this
+    node, plus a margin — longer than that and it has been let go."""
+    hid = razer_dir(path)
+    if hid is None:
+        return TILT_FIRST_GAP, TILT_REPEAT_GAP
+    try:
+        delay = int((hid / "tilt_repeat_delay").read_text()) / 1000
+        repeat = int((hid / "tilt_repeat").read_text()) / 1000
+    except (OSError, ValueError):
+        return TILT_FIRST_GAP, TILT_REPEAT_GAP
+    if not delay or not repeat:      # no repeating: one event per tilt
+        return TILT_MARGIN, TILT_MARGIN
+    return delay + TILT_MARGIN, repeat + TILT_MARGIN
+
+
+def read_dpi(hid):
+    try:
+        return int((hid / "dpi").read_text().split(":")[0])
+    except (OSError, ValueError):
+        return None
+
+
+def write_dpi(hid, value, name):
+    try:
+        (hid / "dpi").write_bytes(struct.pack(">H", value))
+    except OSError as exc:
+        log(f"{name}: cannot set DPI via {hid}: {exc}")
+        return False
+    return True
+
+
+def next_dpi(current, up, steps):
+    """The step after `current` going up or down; stays put at either end."""
+    if up:
+        return next((d for d in steps if d > current), steps[-1])
+    return next((d for d in reversed(steps) if d < current), steps[0])
+
+
+def razer_mice():
+    """{openrazer dir: device name} for every connected openrazer mouse."""
+    mice = {}
+    for path in list_event_nodes():
+        identity = node_identity(path)
+        if identity:
+            for hid in razer_pointer_dirs(identity[0]):
+                mice[hid] = identity[0]
+    return mice
+
+
+class DpiControl:
+    """DPI changes on openrazer mice: from the Naga's own DPI buttons in driver
+    mode, and from the dpi_*() macro actions on any key."""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.steps = {}           # device name -> tuple of steps, from clients
+
+    def load(self, steps):
+        """Every device's steps at once, as clients send them (devices.json)."""
+        if not isinstance(steps, dict):
+            return
+        loaded = {}
+        for name, value in steps.items():
+            valid = valid_dpi_steps(value)
+            if isinstance(name, str) and valid:
+                loaded[name] = valid
+        self.steps = loaded
+
+    def targets(self, only=None):
+        mice = razer_mice() if only is None else only
+        if not mice:
+            log("DPI action: no openrazer mouse is connected")
+        return mice
+
+    def changed(self, name, old, new):
+        log(f"{name}: DPI {old} -> {new}")
+        self.engine.broadcast_dpi(name, old, new)
+
+    def step(self, up, only=None):
+        for hid, name in self.targets(only).items():
+            current = read_dpi(hid)
+            if current is None:
+                continue
+            target = next_dpi(current, up, self.steps.get(name, DPI_STEPS))
+            if target != current and write_dpi(hid, target, name):
+                self.changed(name, current, target)
+
+    def set(self, value):
+        """Set every mouse to `value`. {dir: (name, previous DPI)} for restore()."""
+        previous = {}
+        for hid, name in self.targets().items():
+            current = read_dpi(hid)
+            if current is None:
+                continue
+            previous[hid] = (name, current)
+            if current != value and write_dpi(hid, value, name):
+                self.changed(name, current, value)
+        return previous
+
+    def restore(self, previous):
+        for hid, (name, value) in previous.items():
+            current = read_dpi(hid)
+            if current is not None and current != value and write_dpi(hid, value, name):
+                self.changed(name, current, value)
+
+
+class DriverModes:
+    """Razer mice switched into driver mode for as long as a preset needs it.
+
+    In normal mode a Naga's tilt is indistinguishable from turning the wheel,
+    so a preset that maps either is applied with the mouse in driver mode. Only
+    mice this put into driver mode are put back: one already in it was set up
+    that way by someone else.
+    """
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.ours = {}        # openrazer dir -> device name
+        self.holds = {}       # device name -> TimerHandle (GUI learning/capturing)
+
+    def wanted(self, name):
+        if name in self.holds:
+            return True
+        binding = self.engine.bindings.get(name)
+        return bool(binding and not self.engine.paused
+                    and binding.trigger_set & SCROLL_CODES)
+
+    @staticmethod
+    def read(hid):
+        try:
+            return (hid / "device_mode").read_bytes()[:2]
+        except OSError:
+            return None
+
+    def write(self, hid, mode, name):
+        try:
+            (hid / "device_mode").write_bytes(mode)
+        except OSError as exc:
+            log(f"{name}: cannot set device mode via {hid}: {exc}")
+            self.engine.note_error(f"{name}: cannot set driver mode: {exc}")
+            return False
+        log(f"{name}: {'driver' if mode == RAZER_DRIVER_MODE else 'normal'} mode ({hid.name})")
+        return True
+
+    def update(self, name):
+        want = self.wanted(name)
+        current = razer_pointer_dirs(name) if want or name in self.ours.values() else set()
+        for hid, owner in list(self.ours.items()):
+            if owner != name:
+                continue
+            if hid not in current:
+                del self.ours[hid]          # unplugged: it came back in normal mode
+            elif not want:
+                self.write(hid, RAZER_NORMAL_MODE, name)
+                del self.ours[hid]
+        if not want:
+            return
+        for hid in current:
+            mode = self.read(hid)
+            if mode == RAZER_DRIVER_MODE:
+                continue                    # ours already, or someone else's
+            if hid in self.ours or mode is not None:
+                if self.write(hid, RAZER_DRIVER_MODE, name):
+                    self.ours[hid] = name
+
+    def hold(self, name, seconds):
+        handle = self.holds.pop(name, None)
+        if handle:
+            handle.cancel()
+        if is_number(seconds) and seconds > 0:
+            self.holds[name] = asyncio.get_running_loop().call_later(
+                seconds, self.hold, name, 0)
+        self.update(name)
+
+    def active(self, name):
+        return sorted(str(h) for h, owner in self.ours.items() if owner == name)
+
+    def restore_all(self):
+        for handle in self.holds.values():
+            handle.cancel()
+        self.holds.clear()
+        for hid, name in list(self.ours.items()):
+            self.write(hid, RAZER_NORMAL_MODE, name)
+        self.ours.clear()
+
+
 class SourceNode:
     """One grabbed /dev/input node and the device forwarding what isn't mapped."""
 
@@ -866,9 +1220,14 @@ class SourceNode:
         self.forward = None
         self.fwd_down = set()
         self.task = None
+        self.tilt_gaps = tilt_gaps(path)
+        self.razer = razer_dir(path)
+        info = device.info
+        self.dpi_buttons = (RAZER_DPI_BUTTONS.get(info.product, ())
+                            if self.razer and info.vendor == RAZER_VENDOR else ())
 
     def codes(self):
-        return set(self.device.capabilities().get(EV_KEY, []))
+        return node_codes(self.device)
 
     def open_forward(self):
         caps = self.device.capabilities(absinfo=True)
@@ -934,7 +1293,7 @@ class CompiledMapping:
         if kind == "macro":
             self.runner = MacroRunner(payload, binding.emit_for(self),
                                       binding.engine.variables, settings,
-                                      binding.listeners)
+                                      binding.listeners, binding.engine.dpi)
 
     def activate(self):
         if self.active:
@@ -978,6 +1337,9 @@ class DeviceBinding:
         self.route = {}          # code -> ("fwd", node) | ("map", mapping) | None
         self.listeners = set()
         self.errors = []
+        self.tilts = {}          # held tilt code -> TimerHandle that releases it
+        self.dpi_down = set()    # DPI buttons whose press stepped the DPI
+        self.swallow = {}        # scroll axis -> was its last event a mapped trigger
 
     def emit_for(self, mapping):
         return lambda t, c, v: self.emit(mapping, t, c, v)
@@ -1008,6 +1370,7 @@ class DeviceBinding:
         return self.errors
 
     def clear_mappings(self):
+        self.cancel_tilts()
         for mapping in self.mappings:
             mapping.shutdown()
         for code, route in list(self.route.items()):
@@ -1021,6 +1384,7 @@ class DeviceBinding:
         for path in list(self.nodes):
             self.drop_node(path)
         self.waiting.clear()
+        self.engine.driver_modes.update(self.name)
 
     # nodes ----------------------------------------------------------------
     def wanted(self, codes):
@@ -1036,6 +1400,7 @@ class DeviceBinding:
             identity = node_identity(path)
             if identity and identity[0] == self.name:
                 self.try_attach(path, identity)
+        self.engine.driver_modes.update(self.name)
 
     def try_attach(self, path, identity):
         if path in self.waiting:
@@ -1044,8 +1409,7 @@ class DeviceBinding:
             device = evdev.InputDevice(path)
         except OSError:
             return
-        codes = set(device.capabilities().get(EV_KEY, []))
-        if not self.wanted(codes):
+        if not self.wanted(node_codes(device)):
             device.close()
             return
         if device.active_keys():
@@ -1112,12 +1476,20 @@ class DeviceBinding:
                     best = mapping
         return best
 
+    def notify(self, code, value):
+        for listener in list(self.listeners):
+            listener(EV_KEY, code, value)
+        if value in (0, 1):
+            self.engine.broadcast(self.name, code, value)
+
     def handle(self, node, ev):
+        if ev.type == EV_REL and self.trigger_set & SCROLL_CODES:
+            if self.handle_scroll(node, ev):
+                return
+        if ev.type == EV_KEY and self.handle_dpi(node, ev):
+            return
         if ev.type == EV_KEY:
-            for listener in list(self.listeners):
-                listener(ev.type, ev.code, ev.value)
-            if ev.value in (0, 1):
-                self.engine.broadcast(self.name, ev.code, ev.value)
+            self.notify(ev.code, ev.value)
         if ev.type != EV_KEY or ev.code not in self.trigger_set:
             if ev.type == EV_KEY:
                 if ev.value == 1:
@@ -1128,12 +1500,19 @@ class DeviceBinding:
                     self.down.discard(ev.code)
             node.write_forward(ev)
             return
+        self.key(node, ev.code, ev.value, ev)
 
-        code = ev.code
-        if ev.value == 1:
+    def key(self, node, code, value, ev=None):
+        """A trigger key going down (1), up (0) or repeating (2). `ev` is the
+        real event to forward when nothing is mapped to it; scroll triggers
+        have none — their scroll event is forwarded by handle_scroll instead."""
+        if value == 1:
             self.down.add(code)
             mapping = self.best_mapping(code)
             if mapping is None:
+                if ev is None:
+                    self.route[code] = None
+                    return
                 self.route[code] = ("fwd", node)
                 node.write_forward(ev)
                 node.forward.syn()
@@ -1149,7 +1528,7 @@ class DeviceBinding:
                         route[1].fwd_down.discard(other)
                         self.route[other] = None
             mapping.activate()
-        elif ev.value == 0:
+        elif value == 0:
             self.down.discard(code)
             route = self.route.pop(code, None)
             if route is None:
@@ -1165,10 +1544,87 @@ class DeviceBinding:
                 route[1].write_forward(ev)
                 route[1].forward.syn()
 
+    def handle_dpi(self, node, ev):
+        """A Razer DPI button in driver mode, not mapped: step the DPI as the
+        firmware would have, and keep it from the desktop. True when used."""
+        if ev.code not in node.dpi_buttons or ev.code in self.trigger_set:
+            return False
+        if ev.value == 1:
+            if node.razer not in self.engine.driver_modes.ours or ev.code in self.route:
+                return False
+            self.dpi_down.add(ev.code)
+            self.engine.dpi.step(ev.code == node.dpi_buttons[0], only={node.razer: self.name})
+            return True
+        if ev.code in self.dpi_down:     # its release or repeat
+            if ev.value == 0:
+                self.dpi_down.discard(ev.code)
+            return True
+        return False
+
+    def handle_scroll(self, node, ev):
+        """Wheel and tilt as trigger keys. True when the event was used by a
+        mapping and must not be forwarded."""
+        code = scroll_trigger(ev.code, ev.value)
+        if code in TILT_CODES and ev.code not in HI_RES_OF:
+            # Tilting the other way lets go of a held tilt, mapped or not.
+            other = TILT_LEFT if code == TILT_RIGHT else TILT_RIGHT
+            if other in self.tilts:
+                self.end_tilt(other)
+        if code is None or code not in self.trigger_set:
+            return False
+        if ev.code in HI_RES_OF:
+            # The hi-res half of a notch follows its low-res event in the same
+            # frame, and goes wherever that one went. Before any low-res event
+            # (a hi-res wheel's first partial step) assume a plain mapping eats it.
+            fallback = any(m.codes == (code,) for m in self.mappings)
+            return self.swallow.get((HI_RES_OF[ev.code], code), fallback)
+        if code in TILT_CODES:
+            used = self.tilt(node, code)
+        else:
+            # A wheel notch has no hold: each one is a tap.
+            self.notify(code, 1)
+            self.key(node, code, 1)
+            route = self.route.get(code)
+            used = bool(route and route[0] == "map")
+            self.key(node, code, 0)
+            self.notify(code, 0)
+        self.swallow[(ev.code, code)] = used
+        return used
+
+    def tilt(self, node, code):
+        """A tilt event: the first presses, the repeats of a held tilt keep it
+        down, and it is released once they stop coming."""
+        first_gap, repeat_gap = node.tilt_gaps
+        handle = self.tilts.pop(code, None)
+        if handle:
+            handle.cancel()
+            gap = repeat_gap
+        else:
+            gap = first_gap
+            self.notify(code, 1)
+            self.key(node, code, 1)
+        self.tilts[code] = asyncio.get_running_loop().call_later(gap, self.end_tilt, code)
+        route = self.route.get(code)
+        return bool(route and route[0] == "map")
+
+    def end_tilt(self, code):
+        handle = self.tilts.pop(code, None)
+        if handle is None:
+            return
+        handle.cancel()
+        self.key(None, code, 0)
+        self.notify(code, 0)
+
+    def cancel_tilts(self):
+        for code in list(self.tilts):
+            self.end_tilt(code)
+        self.swallow.clear()
+
     def describe(self):
         return {"device": self.name, "preset": self.preset_name,
                 "mappings": len(self.mappings), "nodes": sorted(self.nodes),
                 "waiting_for_key_release": sorted(self.waiting),
+                "driver_mode": self.engine.driver_modes.active(self.name),
                 "errors": self.errors}
 
 
@@ -1184,6 +1640,9 @@ class Engine:
         self.recent_errors = []
         self.watchers = {}           # device name -> {StreamWriter}
         self.outputs = None
+        self.driver_modes = DriverModes(self)
+        self.dpi = DpiControl(self)
+        self.dpi_watchers = set()    # StreamWriters of `watch-dpi` clients
 
     def note_error(self, text):
         self.recent_errors = (self.recent_errors + [f"{time.strftime('%H:%M:%S')} {text}"])[-20:]
@@ -1198,6 +1657,8 @@ class Engine:
             device = msg.get("device")
             if not isinstance(device, str) or not device:
                 return {"ok": False, "error": "no device given"}
+            if "dpi_steps" in msg:
+                self.dpi.load(msg["dpi_steps"])
             binding = self.bindings.get(device) or DeviceBinding(self, device)
             try:
                 errors = binding.apply(str(msg.get("preset_name") or "?"), msg.get("preset"))
@@ -1237,6 +1698,18 @@ class Engine:
                 self.pause_handle = None
             self.set_paused(False)
             return {"ok": True}
+        if cmd == "dpi-steps":
+            self.dpi.load(msg.get("steps"))
+            return {"ok": True}
+        if cmd == "scroll-capture":
+            # The GUI is about to learn or record from this device: let its
+            # tilt be told from its wheel meanwhile (see DriverModes). Expires
+            # by itself, so a GUI that dies can't leave the mouse switched.
+            device = msg.get("device")
+            if not isinstance(device, str) or not device:
+                return {"ok": False, "error": "no device given"}
+            self.driver_modes.hold(device, msg.get("seconds"))
+            return {"ok": True, "driver_mode": self.driver_modes.active(device)}
         if cmd == "release-all":
             self.outputs.release_everything()
             return {"ok": True}
@@ -1255,6 +1728,7 @@ class Engine:
         log("paused" if paused else "resumed")
         for binding in self.bindings.values():
             if paused:
+                binding.cancel_tilts()
                 for mapping in binding.mappings:
                     mapping.shutdown()
                 binding.route.clear()
@@ -1279,6 +1753,27 @@ class Engine:
                 writer.close()
                 continue
             writer.write(line)
+
+    def broadcast_dpi(self, device, old, new):
+        """Tell `watch-dpi` clients (the notification helper) a DPI changed."""
+        line = (json.dumps({"device": device, "old": old, "new": new}) + "\n").encode()
+        for writer in list(self.dpi_watchers):
+            transport = writer.transport
+            if transport.is_closing() or transport.get_write_buffer_size() > 65536:
+                self.dpi_watchers.discard(writer)
+                writer.close()
+                continue
+            writer.write(line)
+
+    async def watch_dpi(self, reader, writer):
+        self.dpi_watchers.add(writer)
+        writer.write((json.dumps({"ok": True, "watching": "dpi"}) + "\n").encode())
+        try:
+            await writer.drain()
+            while await reader.read(1024):
+                pass
+        finally:
+            self.dpi_watchers.discard(writer)
 
     async def watch(self, device, reader, writer):
         """Keep the connection open, streaming key presses, until it closes."""
@@ -1314,6 +1809,9 @@ class Engine:
                                 and isinstance(msg.get("device"), str):
                             await self.watch(msg["device"], reader, writer)
                             return
+                        if isinstance(msg, dict) and msg.get("command") == "watch-dpi":
+                            await self.watch_dpi(reader, writer)
+                            return
                         reply = self.request(msg if isinstance(msg, dict) else {})
                     except ValueError:
                         reply = {"ok": False, "error": "request is not JSON"}
@@ -1331,7 +1829,7 @@ class Engine:
         known = {}
         while True:
             await asyncio.sleep(SCAN_INTERVAL)
-            if not self.bindings:
+            if not self.bindings and not self.driver_modes.holds:
                 continue
             current = {}
             for path in list_event_nodes():
@@ -1346,6 +1844,10 @@ class Engine:
                     if (identity[0] == binding.name and path not in binding.nodes
                             and known.get(path) != identity):
                         binding.try_attach(path, identity)
+            if current != known:
+                # A replugged Razer mouse comes back in normal mode.
+                for name in set(self.bindings) | set(self.driver_modes.holds):
+                    self.driver_modes.update(name)
             # Only new or changed nodes are retried; a node that is simply not
             # needed is not reopened every second.
             known = current
@@ -1370,14 +1872,16 @@ class Engine:
         log("shutting down")
         # Watch clients keep their connection open for good; close them, or
         # the server waits for them forever and the service never stops.
-        for writers in list(self.watchers.values()):
+        for writers in list(self.watchers.values()) + [self.dpi_watchers]:
             for writer in list(writers):
                 writer.close()
         self.watchers.clear()
+        self.dpi_watchers.clear()
         server.close()
         hotplug.cancel()
         for binding in self.bindings.values():
             binding.stop()
+        self.driver_modes.restore_all()
         self.outputs.close()
         try:
             path.unlink()
@@ -1413,6 +1917,80 @@ def read_engine_conf(path=ENGINE_CONF):
 
 # ---------------------------------------------------------------- client side
 
+def config_dir():
+    """The folder config.txt is in: AUTOSWITCH_CONFIG(_DIR), else this file's."""
+    if os.environ.get("AUTOSWITCH_CONFIG"):
+        return Path(os.environ["AUTOSWITCH_CONFIG"]).expanduser().parent
+    if os.environ.get("AUTOSWITCH_CONFIG_DIR"):
+        return Path(os.environ["AUTOSWITCH_CONFIG_DIR"]).expanduser()
+    return Path(__file__).resolve().parent
+
+
+def show_osd(text):
+    """Plasma's on-screen display — the volume/brightness popup. It is made
+    for rapid changes, where Plasma refuses a burst of notifications as spam.
+    False where there is no Plasma, so the caller can fall back."""
+    import subprocess
+    try:
+        return subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.kde.plasmashell",
+             "--object-path", "/org/kde/osdService",
+             "--method", "org.kde.osdService.showText", "input-mouse", text],
+            capture_output=True, timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def watch_dpi(socket_path, devices_file, notify):
+    """Print each DPI change the engine reports; with `notify`, also show it
+    on screen — Plasma's OSD, else a notification replacing the previous one.
+    Reconnects when the engine restarts; runs until killed."""
+    import subprocess
+    note_id = None
+    while True:
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(socket_path or DEFAULT_SOCKET)
+            sock.sendall(b'{"command": "watch-dpi"}\n')
+            stream = sock.makefile("rb")
+            for line in stream:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if "new" not in msg:
+                    continue
+                print(f"{msg.get('device')}: DPI {msg.get('old')} -> {msg['new']}", flush=True)
+                # Read each time, so the window's on/off switch applies at once.
+                if not notify or read_devices_file(devices_file).get(
+                        "dpi_notifications", True) is False:
+                    continue
+                text = f"DPI {msg['new']}"
+                if show_osd(text):
+                    continue
+                cmd = ["notify-send", "-a", "TuxSwitch", "-p", "-t", "1500",
+                       "-h", "boolean:transient:true", text, f"{msg.get('old')} → {msg['new']}"]
+                if note_id:
+                    cmd[1:1] = ["-r", note_id]
+                try:
+                    out = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                    # A refused one leaves nothing to replace: start afresh next time.
+                    note_id = out.stdout.strip() if out.returncode == 0 else None
+                    if out.returncode:
+                        print(f"notify-send failed ({out.returncode}): {out.stderr.strip()}",
+                              file=sys.stderr, flush=True)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"notify-send failed: {exc}", file=sys.stderr, flush=True)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except (OSError, UnboundLocalError):
+                pass
+        time.sleep(2)
+
+
 def preset_dir(explicit=None):
     """Where presets live: beside config.txt, like everything else.
 
@@ -1423,12 +2001,7 @@ def preset_dir(explicit=None):
         return Path(explicit).expanduser()
     if os.environ.get("AUTOSWITCH_PRESET_DIR"):
         return Path(os.environ["AUTOSWITCH_PRESET_DIR"]).expanduser()
-    if os.environ.get("AUTOSWITCH_CONFIG"):
-        base = Path(os.environ["AUTOSWITCH_CONFIG"]).expanduser().parent
-    elif os.environ.get("AUTOSWITCH_CONFIG_DIR"):
-        base = Path(os.environ["AUTOSWITCH_CONFIG_DIR"]).expanduser()
-    else:
-        base = Path(__file__).resolve().parent
+    base = config_dir()
     settings = base / "settings.conf"
     try:
         for line in settings.read_text().splitlines():
@@ -1508,6 +2081,25 @@ def mappable_devices():
 
 # --------------------------------------------------- Input Remapper import
 
+def remapper_trigger_name(item):
+    """Our trigger name for one Input Remapper input, or None. Wheel and tilt
+    inputs are EV_REL with a signed analog_threshold for the direction."""
+    try:
+        ev_type, code = int(item.get("type", 1)), int(item["code"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if ev_type == EV_KEY:
+        return code_name(code)
+    if ev_type == EV_REL:
+        try:
+            direction = int(item.get("analog_threshold") or 0)
+        except (TypeError, ValueError):
+            return None
+        trigger = scroll_trigger(code, direction)
+        return code_name(trigger) if trigger is not None else None
+    return None
+
+
 def convert_remapper_preset(raw, device):
     """An Input Remapper preset (parsed JSON) in this program's format.
 
@@ -1520,20 +2112,23 @@ def convert_remapper_preset(raw, device):
         entries = []
         for key, value in (raw.get("mapping") or {}).items():
             try:
-                ev_type, code = (int(x) for x in str(key).split(",")[:2])
+                parts = [int(x) for x in str(key).split(",")]
+                ev_type, code = parts[:2]
             except ValueError:
                 notes.append(f"unreadable 1.x trigger “{key}” left out")
                 continue
-            entries.append({"input_combination": [{"type": ev_type, "code": code}],
+            direction = parts[2] if len(parts) > 2 else 0
+            entries.append({"input_combination": [{"type": ev_type, "code": code,
+                                                   "analog_threshold": direction}],
                             "output_symbol": value[0] if isinstance(value, list) else value})
         raw = entries
     mappings, seen = [], {}
     for entry in raw if isinstance(raw, list) else []:
         combo = entry.get("input_combination") or []
-        if not combo or any(int(i.get("type", 1)) != EV_KEY for i in combo):
+        names = [remapper_trigger_name(i) for i in combo]
+        if not combo or None in names:
             notes.append("a non-key trigger (axis/wheel) was left out")
             continue
-        names = [code_name(int(i["code"])) for i in combo]
         output = (entry.get("output_symbol") or "").strip()
         if not output and entry.get("output_code") is not None:
             output = code_name(int(entry["output_code"]))
@@ -1625,6 +2220,8 @@ def main(argv=None):
     parser.add_argument("--socket", help="engine socket (default %(default)s)",
                         default=os.environ.get("AUTOSWITCH_ENGINE_SOCKET") or DEFAULT_SOCKET)
     parser.add_argument("--preset-dir", help="preset folder (default: presets/ beside config.txt)")
+    parser.add_argument("--devices-file",
+                        help=f"per-device settings (default: {DEVICES_FILE} beside config.txt)")
     sub = parser.add_subparsers(dest="command", required=True)
     d = sub.add_parser("daemon", help="run the engine (root)")
     d.add_argument("--allow-uid", type=int, action="append", default=[],
@@ -1651,7 +2248,18 @@ def main(argv=None):
     i = sub.add_parser("import", help="copy Input Remapper presets into this format")
     i.add_argument("--from", dest="source", help="Input Remapper presets folder")
     i.add_argument("--force", action="store_true", help="overwrite presets already imported")
+    w = sub.add_parser("watch-dpi", help="print DPI changes as they happen")
+    w.add_argument("--notify", action="store_true", help="also show desktop notifications")
     args = parser.parse_args(argv)
+    devices_file = Path(args.devices_file).expanduser() if args.devices_file \
+        else config_dir() / DEVICES_FILE
+
+    if args.command == "watch-dpi":
+        try:
+            watch_dpi(args.socket, devices_file, args.notify)
+        except KeyboardInterrupt:
+            pass
+        return 0
 
     if args.command == "daemon":
         if evdev is None:
@@ -1697,7 +2305,9 @@ def main(argv=None):
             print(exc, file=sys.stderr)
             return 1
         reply = send({"command": "apply", "device": args.device,
-                      "preset_name": args.preset, "preset": data}, args.socket)
+                      "preset_name": args.preset, "preset": data,
+                      "dpi_steps": dpi_steps_of(read_devices_file(devices_file))},
+                     args.socket)
     elif args.command == "stop":
         reply = send({"command": "stop", "device": args.device}, args.socket)
     elif args.command == "pause":

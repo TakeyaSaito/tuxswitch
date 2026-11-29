@@ -84,6 +84,8 @@ elif [[ -z "$PRESET_DIR" ]]; then
   PRESET_DIR="${CONFIG_DIR_RESOLVED}/presets"
 fi
 ENGINE="${SCRIPT_DIR}/remap-engine.py"
+# Per-device settings (DPI steps), sent to the engine with every apply.
+DEVICES_FILE="${CONFIG_DIR_RESOLVED}/devices.json"
 
 NOTIFY_APPNAME="TuxSwitch"
 STATE_DIR="${XDG_STATE_HOME}/${APP_NAME}"
@@ -109,7 +111,7 @@ is_running(){
 
 # The engine is a root system service; the switcher only ever talks to its
 # socket, so it needs no privileges of its own.
-engine(){ python3 "$ENGINE" --preset-dir "$PRESET_DIR" "$@"; }
+engine(){ python3 "$ENGINE" --preset-dir "$PRESET_DIR" --devices-file "$DEVICES_FILE" "$@"; }
 
 # The engine's pid, or nothing when it is not answering. A new pid means it
 # restarted and has forgotten every preset, so they must all be re-applied.
@@ -172,7 +174,15 @@ paths(){
 
 # ---------------- worker ----------------
 run_worker(){
-  trap 'log "Exiting."; exit 0' INT TERM HUP
+  # DPI changes are shown as notifications by a helper listening to the
+  # engine (which, being root, can't reach the desktop itself).
+  local dpi_watch_pid=""
+  if [[ "${ENABLE_NOTIFICATIONS}" -eq 1 ]] && command -v notify-send >/dev/null 2>&1; then
+    export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+    python3 "$ENGINE" --devices-file "$DEVICES_FILE" watch-dpi --notify >/dev/null 2>&1 &
+    dpi_watch_pid=$!
+  fi
+  trap 'log "Exiting."; [[ -n "$dpi_watch_pid" ]] && kill "$dpi_watch_pid" 2>/dev/null; exit 0' INT TERM HUP
   local last_reload=0
   declare -A LAST_PRESET   # device -> preset currently applied
   # A preset that failed is not retried every check: it is retried quietly at
