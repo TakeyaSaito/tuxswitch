@@ -145,7 +145,21 @@ Double-clicking `install.sh` in a file manager works too — it reopens itself i
 terminal so you can read the report and answer the prompt.
 
 Options: `--prefix DIR`, `--here`, `--yes`, `--no-service`, `--no-desktop`,
-`--no-start`, `--no-engine`, `--no-install-deps`, `--check`.
+`--no-start`, `--no-engine`, `--no-install-deps`, `--check`, `--openrazer`,
+`--no-openrazer`, `--access-only`.
+
+**User groups and Razer gear.** The GUI reads input devices itself (recording,
+learning layouts), so if any `/dev/input` node is unreadable the installer adds
+you to the group that owns them (usually `input`). If a Razer device is plugged
+in and [OpenRazer](https://openrazer.github.io) isn't installed, it offers to
+install it (optional: TuxSwitch works without it). It also adds the kernel
+headers its DKMS driver needs, adds you to the group OpenRazer's udev rule uses
+(`plugdev` on Debian/Ubuntu, `openrazer` on Arch), and enables its daemon.
+This only happens where your distro's package sources carry OpenRazer. Ubuntu's PPA
+and Fedora/openSUSE's OBS repository are never added for you: the installer
+prints the steps instead. `--yes` alone never installs OpenRazer; add
+`--openrazer` for that. `./install.sh --access-only` does just this part, and
+the GUI's Status page offers it when it notices something missing.
 
 Missing dependencies are detected and, with your confirmation, installed for you
 — it maps package names across pacman, apt, dnf, zypper, apk, xbps, emerge and

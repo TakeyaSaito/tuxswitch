@@ -46,7 +46,7 @@ except ImportError:  # the client half still works for `check` and `import`
     ecodes = None
 
 APP_NAME = "tuxswitch"
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 PRESET_FORMAT = "tuxswitch-preset"
 # Written before the rename to TuxSwitch; read the same, rewritten on save.
 LEGACY_FORMATS = {"saitos-autoswitcher-preset"}

@@ -19,6 +19,10 @@
 #   ./install.sh --no-install-deps  never offer to install missing packages
 #   ./install.sh --yes           don't ask for confirmation
 #   ./install.sh --check         only report what's missing, change nothing
+#   ./install.sh --openrazer     install OpenRazer without asking (Razer gear)
+#   ./install.sh --no-openrazer  never offer OpenRazer
+#   ./install.sh --access-only   only the user groups and the OpenRazer offer;
+#                                the GUI runs this when something is missing
 
 set -eu
 
@@ -74,6 +78,8 @@ ENGINE_CONF_DIR="/etc/$APP_NAME"
 # In place by default: the folder stays self-contained wherever the user put it,
 # and both halves read the config.txt sitting beside them.
 ASSUME_YES=0; PREFIX_SET=0; WANT_DEPS=1; FOLLOWED_EXISTING=0
+WANT_OPENRAZER=1     # 0 never, 1 offer, 2 install without asking
+ACCESS_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -87,6 +93,9 @@ while [ $# -gt 0 ]; do
     --no-start) WANT_START=0; shift ;;
     --no-engine) WANT_ENGINE=0; shift ;;
     --check) CHECK_ONLY=1; shift ;;
+    --openrazer) WANT_OPENRAZER=2; shift ;;
+    --no-openrazer) WANT_OPENRAZER=0; shift ;;
+    --access-only) ACCESS_ONLY=1; shift ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -249,6 +258,236 @@ pkg_hint() {
   echo "${ROOT_PREFIX:+$ROOT_PREFIX }$(install_command "$name")"
 }
 
+# Ask on the terminal; $2 is the answer when Enter is pressed (or nobody can be
+# asked). Returns 0 for yes.
+ask_yn() {
+  printf '%s ' "$1"
+  a=""
+  if [ -r /dev/tty ] && [ -c /dev/tty ] && read -r a 2>/dev/null </dev/tty; then :
+  elif [ -t 0 ]; then read -r a || a=""; fi
+  [ -n "$a" ] || a="$2"
+  case "$a" in [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+
+as_root() { ${ROOT_PREFIX:+$ROOT_PREFIX }"$@"; }
+
+# ------------------------------------------------- user groups and OpenRazer
+# The GUI reads input devices itself (recording, learning layouts, lighting up
+# keys), so the user needs the group that owns /dev/input. OpenRazer's daemon
+# refuses to start unless the user is in the group its udev rule hands the
+# devices to — "plugdev" on Debian/Ubuntu, "openrazer" on Arch — so that group
+# is read from the installed rule rather than guessed.
+ME="$(id -un)"
+in_group_db()      { id -nG "$ME" 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
+in_group_session() { id -nG 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
+
+razer_products() {     # one line per Razer USB device that is plugged in
+  for v in /sys/bus/usb/devices/*/idVendor; do
+    [ -r "$v" ] && [ "$(cat "$v" 2>/dev/null)" = 1532 ] || continue
+    d="${v%/idVendor}"
+    cat "$d/product" 2>/dev/null || echo "Razer device $(cat "$d/idProduct" 2>/dev/null)"
+  done | sort -u
+}
+
+have_openrazer() { have openrazer-daemon || [ -x /usr/bin/openrazer-daemon ]; }
+
+openrazer_group() {
+  for r in /etc/udev/rules.d/99-razer.rules /usr/lib/udev/rules.d/99-razer.rules \
+           /lib/udev/rules.d/99-razer.rules; do
+    [ -r "$r" ] || continue
+    g=$(sed -n 's/.*GROUP:\{0,1\}="\([^"]*\)".*/\1/p' "$r" | head -1)
+    [ -n "$g" ] && { echo "$g"; return 0; }
+  done
+  return 0
+}
+
+input_group() {        # the group that owns the input nodes, if any are unreadable
+  for n in /dev/input/event*; do
+    [ -e "$n" ] || continue
+    [ -r "$n" ] && continue
+    g=$(stat -c %G "$n" 2>/dev/null)
+    [ -n "$g" ] && [ "$g" != root ] && [ "$g" != UNKNOWN ] && { echo "$g"; return 0; }
+  done
+  return 0
+}
+
+pkg_available() {
+  case "$PM" in
+    pacman) pacman -Si "$1" >/dev/null 2>&1 ;;
+    apt)    apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]' ;;
+    dnf|yum) "$PM" -q info "$1" >/dev/null 2>&1 ;;
+    zypper) zypper -q info "$1" 2>/dev/null | grep -q '^Name' ;;
+    *)      return 1 ;;
+  esac
+}
+
+pkg_installed() {
+  case "$PM" in
+    pacman) pacman -Q "$1" >/dev/null 2>&1 ;;
+    apt)    dpkg -s "$1" 2>/dev/null | grep -q '^Status: install ok installed' ;;
+    dnf|yum|zypper) rpm -q "$1" >/dev/null 2>&1 ;;
+    *)      return 1 ;;
+  esac
+}
+
+# The driver is a DKMS module, so it needs headers for the running kernel.
+kernel_headers_pkg() {
+  case "$PM" in
+    pacman)
+      k=$(pacman -Qqo "/usr/lib/modules/$(uname -r)/vmlinuz" 2>/dev/null) || return 0
+      echo "$k-headers" ;;
+    apt)    echo "linux-headers-$(uname -r)" ;;
+    dnf|yum) echo "kernel-devel-$(uname -r)" ;;
+    zypper) echo "kernel-default-devel" ;;
+  esac
+}
+
+# Packages for OpenRazer here, or nothing if the distro's sources don't have it.
+openrazer_pkgs() {
+  case "$PM" in
+    pacman) main="openrazer-daemon python-openrazer" ;;
+    apt|dnf|yum|zypper) main="openrazer-meta" ;;
+    *) return 0 ;;
+  esac
+  for p in $main; do pkg_available "$p" || return 0; done
+  h=$(kernel_headers_pkg)
+  if [ -n "$h" ] && ! pkg_installed "$h" && pkg_available "$h"; then main="$h $main"; fi
+  echo "$main"
+}
+
+openrazer_manual_steps() {
+  . /etc/os-release 2>/dev/null || true
+  say "    OpenRazer isn't in this system's package sources. To add it:"
+  case "${ID:-} ${ID_LIKE:-}" in
+    *ubuntu*|*pop*|*linuxmint*)
+      say "      sudo add-apt-repository ppa:openrazer/stable"
+      say "      sudo apt update && sudo apt install openrazer-meta" ;;
+    *fedora*)
+      say "      sudo dnf install kernel-devel"
+      say "      sudo dnf config-manager addrepo --from-repofile=https://openrazer.github.io/hardware:razer.repo"
+      say "      sudo dnf install openrazer-meta" ;;
+    *suse*)
+      say "      add the hardware:razer repository from openrazer.github.io, then"
+      say "      sudo zypper install openrazer-meta" ;;
+  esac
+  say "    Instructions for every distro: https://openrazer.github.io/#download"
+  say "    Then run ./install.sh --access-only to set up the groups."
+}
+
+# Install OpenRazer if Razer gear is plugged in and it's missing. Optional, so
+# --yes alone never does it (it builds a kernel module); --openrazer opts in.
+RAZER_FOUND=""; OPENRAZER_NEW=0
+offer_openrazer() {
+  RAZER_FOUND="$(razer_products)"
+  [ -n "$RAZER_FOUND" ] || return 0
+  say ""
+  say "Razer devices found:"
+  printf '%s\n' "$RAZER_FOUND" | sed 's/^/    /'
+  if have_openrazer; then
+    ok "OpenRazer is installed"
+    return 0
+  fi
+  say "  OpenRazer (open-source Razer driver: lighting, DPI, polling rate and"
+  say "  battery, for Polychromatic or RazerGenie) isn't installed. TuxSwitch"
+  say "  works without it."
+  [ "$WANT_OPENRAZER" -eq 0 ] && { say "  (skipped: --no-openrazer)"; return 0; }
+  [ "$CHECK_ONLY" -eq 1 ] && return 0
+  pkgs="$(openrazer_pkgs)"
+  if [ -z "$pkgs" ]; then
+    openrazer_manual_steps
+    return 0
+  fi
+  if [ -z "$ROOT_PREFIX" ] && [ "$(id -u)" -ne 0 ]; then
+    warn "no sudo/doas/run0/pkexec — install it as root: $(install_command $pkgs)"
+    return 0
+  fi
+  if [ "$WANT_OPENRAZER" -ne 2 ]; then
+    if [ "$ASSUME_YES" -eq 1 ]; then
+      say "  (not installed with --yes alone; add --openrazer to install it)"
+      return 0
+    fi
+    say "  Would run: ${ROOT_PREFIX:+$ROOT_PREFIX }$(install_command $pkgs)"
+    ask_yn "  Install OpenRazer now? [y/N]" n || { say "  OpenRazer skipped."; return 0; }
+  fi
+  [ "$PM" = apt ] && as_root apt-get update >/dev/null || true
+  # shellcheck disable=SC2046
+  if as_root $(install_command $pkgs); then
+    ok "OpenRazer installed"
+    OPENRAZER_NEW=1
+  else
+    warn "installing OpenRazer did not succeed — TuxSwitch carries on without it"
+  fi
+}
+
+# Join the groups the GUI and OpenRazer need. Changes take effect at the next
+# login, so a group that is set up but not yet active only gets a note.
+RELOGIN=0
+fix_groups() {
+  wanted=""
+  g=$(input_group); [ -n "$g" ] && wanted="$g"
+  if have_openrazer; then
+    g=$(openrazer_group)
+    [ -n "$g" ] && wanted="$wanted $g"
+  fi
+  [ -n "$wanted" ] || return 0
+  say ""
+  say "User groups"
+  for g in $wanted; do
+    if in_group_session "$g"; then ok "$ME is in $g"; continue; fi
+    if in_group_db "$g"; then
+      ok "$ME is in $g (active after you log out and back in)"; RELOGIN=1; continue
+    fi
+    [ "$CHECK_ONLY" -eq 1 ] && { warn "$ME is not in $g"; continue; }
+    if [ -z "$ROOT_PREFIX" ] && [ "$(id -u)" -ne 0 ]; then
+      warn "no sudo/doas/run0/pkexec — run as root: usermod -aG $g $ME"; continue
+    fi
+    getent group "$g" >/dev/null 2>&1 || as_root groupadd -r "$g" || true
+    if as_root usermod -aG "$g" "$ME" 2>/dev/null || as_root gpasswd -a "$ME" "$g" >/dev/null; then
+      ok "added $ME to $g"; RELOGIN=1
+    else
+      warn "could not add $ME to $g — run as root: usermod -aG $g $ME"
+    fi
+  done
+  if have_openrazer && [ "$HAVE_SYSTEMD" -eq 1 ] && [ "$CHECK_ONLY" -eq 0 ] \
+     && systemctl --user cat openrazer-daemon.service >/dev/null 2>&1 \
+     && ! systemctl --user is-enabled --quiet openrazer-daemon.service 2>/dev/null; then
+    systemctl --user enable openrazer-daemon.service >/dev/null 2>&1 \
+      && ok "openrazer-daemon enabled (starts at login)" || true
+  fi
+}
+
+missing_groups() {     # groups fix_groups would add, for the summary
+  g=$(input_group)
+  [ -n "$g" ] && ! in_group_db "$g" && printf '%s ' "$g"
+  if have_openrazer; then
+    g=$(openrazer_group)
+    [ -n "$g" ] && ! in_group_db "$g" && printf '%s ' "$g"
+  fi
+  return 0
+}
+
+access_summary() {
+  if [ "$OPENRAZER_NEW" -eq 1 ]; then
+    say ""
+    say "Reboot to finish setting up OpenRazer: that loads its driver and the new"
+    say "group membership."
+  elif [ "$RELOGIN" -eq 1 ]; then
+    say ""
+    say "Log out and back in for the new group membership to apply."
+  fi
+}
+
+if [ "$ACCESS_ONLY" -eq 1 ]; then
+  HAVE_SYSTEMD=0
+  have systemctl && systemctl --user show-environment >/dev/null 2>&1 && HAVE_SYSTEMD=1
+  say "$DISPLAY_NAME: device access"
+  offer_openrazer
+  fix_groups
+  [ -n "$RAZER_FOUND$(input_group)" ] || { say ""; ok "nothing to set up"; }
+  access_summary
+  exit 0
+fi
+
 MISSING_REQUIRED=0
 say ""
 say "Checking dependencies"
@@ -357,6 +596,8 @@ if [ "$MISSING_REQUIRED" -eq 1 ]; then
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
+  offer_openrazer
+  fix_groups
   say ""
   say "Check only; nothing was installed."
   exit 0
@@ -405,6 +646,14 @@ else
   say ""
   say "The engine service is skipped (--no-engine); nothing outside your home"
   say "directory is touched."
+fi
+GROUPS_TO_ADD="$(missing_groups)"
+if [ -n "$GROUPS_TO_ADD" ]; then
+  say ""
+  say "  Groups          adds $ME to ${GROUPS_TO_ADD% } (to read input devices)"
+fi
+if [ -n "$(razer_products)" ] && ! have_openrazer && [ "$WANT_OPENRAZER" -ne 0 ]; then
+  say "  OpenRazer       Razer gear found; offered separately (optional)"
 fi
 if [ "$PREFIX" != "$SRC_DIR" ]; then
   say "Tip: --here installs into this folder instead, so you can keep the whole"
@@ -655,6 +904,10 @@ UNIT
   fi
 fi
 
+# ------------------------------------------------- OpenRazer and groups
+offer_openrazer
+fix_groups
+
 # ---------------------------------------------------------------- autostart
 if [ "$WANT_SERVICE" -eq 1 ] && [ "$HAVE_SYSTEMD" -eq 1 ]; then
   mkdir -p "$UNIT_DIR"
@@ -733,4 +986,5 @@ say "  Config:     $CONFIG_DIR/config.txt"
 [ "$HAVE_SYSTEMD" -eq 1 ] && [ "$WANT_SERVICE" -eq 1 ] && \
   say "  Logs:       journalctl --user -u $APP_NAME -f"
 [ "$WANT_ENGINE" -eq 1 ] && say "  Engine:     journalctl -u $APP_NAME-engine -f"
+access_summary
 say ""

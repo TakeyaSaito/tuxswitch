@@ -8,9 +8,11 @@ Run with --help for how the config file is located.
 """
 
 import functools
+import grp
 import inspect
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -382,6 +384,103 @@ def unreadable_input_names():
         except OSError:
             pass
     return names
+
+
+# ---------------- device access: groups and OpenRazer ----------------
+# install.sh --access-only does the actual work (it knows the distros); the GUI
+# only notices what is missing and opens it in a terminal.
+
+RAZER_RULES = ("/etc/udev/rules.d/99-razer.rules", "/usr/lib/udev/rules.d/99-razer.rules",
+               "/lib/udev/rules.d/99-razer.rules")
+
+
+def razer_products():
+    """Product names of the Razer USB devices (vendor 1532) plugged in."""
+    names = set()
+    for vendor in Path("/sys/bus/usb/devices").glob("*/idVendor"):
+        try:
+            if vendor.read_text().strip() != "1532":
+                continue
+        except OSError:
+            continue
+        try:
+            names.add((vendor.parent / "product").read_text().strip() or "Razer device")
+        except OSError:
+            names.add("Razer device")
+    return sorted(names)
+
+
+def openrazer_installed():
+    return bool(shutil.which("openrazer-daemon")) or os.access("/usr/bin/openrazer-daemon", os.X_OK)
+
+
+def openrazer_group():
+    """The group OpenRazer's udev rule gives the devices to (plugdev, openrazer…)."""
+    for rules in RAZER_RULES:
+        try:
+            found = re.search(r'GROUP:?="([^"]+)"', Path(rules).read_text())
+        except OSError:
+            continue
+        if found:
+            return found.group(1)
+    return None
+
+
+def input_group():
+    """The group owning input nodes this user can't read, or None if all are readable."""
+    for node in Path("/dev/input").glob("event*"):
+        if os.access(node, os.R_OK):
+            continue
+        try:
+            name = grp.getgrgid(node.stat().st_gid).gr_name
+        except (OSError, KeyError):
+            continue
+        if name != "root":
+            return name
+    return None
+
+
+def group_state(name):
+    """'active' in this session, 'relogin' when added but not yet applied, else 'missing'."""
+    try:
+        gid = grp.getgrnam(name).gr_gid
+    except KeyError:
+        return "missing"
+    if gid in os.getgroups():
+        return "active"
+    user = pwd.getpwuid(os.getuid())
+    if gid in os.getgrouplist(user.pw_name, user.pw_gid):
+        return "relogin"
+    return "missing"
+
+
+def access_report():
+    """What still needs setting up for device access."""
+    razer = razer_products()
+    installed = openrazer_installed()
+    groups = {}
+    for name in (input_group(), openrazer_group() if installed else None):
+        if name:
+            groups[name] = group_state(name)
+    return {"razer": razer, "offer_openrazer": bool(razer) and not installed,
+            "missing": [g for g, st in groups.items() if st == "missing"],
+            "relogin": [g for g, st in groups.items() if st == "relogin"]}
+
+
+def launch_access_setup(*extra):
+    """Open install.sh --access-only in a terminal window. False if it can't."""
+    script = SCRIPT_DIR / "install.sh"
+    if not script.is_file():
+        return False
+    # Without a terminal on stdout the installer reopens itself in one.
+    env = {k: v for k, v in os.environ.items() if k != "AUTOSWITCH_IN_TERMINAL"}
+    try:
+        subprocess.Popen(["/bin/sh", str(script), "--access-only", *extra], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
 
 
 def device_nodes(device_name):
@@ -2413,12 +2512,22 @@ class PresetEditor(QDialog):
         nodes = device_nodes(self.device)
         if not nodes:
             if self.device in unreadable_input_names():
-                QMessageBox.warning(
-                    self, "No permission to read device",
-                    f"“{self.device}” is plugged in, but you don't have "
-                    "permission to read it.<br><br>Add yourself to the "
-                    "<tt>input</tt> group (<tt>sudo usermod -aG input $USER</tt>) "
-                    "and log out and back in.")
+                group = input_group() or "input"
+                if group_state(group) == "relogin":
+                    QMessageBox.warning(
+                        self, "No permission to read device",
+                        f"“{self.device}” is plugged in, and you were added to the "
+                        f"<tt>{group}</tt> group, but that only applies after you "
+                        "log out and back in.")
+                elif QMessageBox.question(
+                        self, "No permission to read device",
+                        f"“{self.device}” is plugged in, but you don't have "
+                        f"permission to read it: you need to be in the <tt>{group}</tt> "
+                        "group.<br><br>Add yourself now? A terminal opens and asks for "
+                        "your password; log out and back in afterwards.") \
+                        == QMessageBox.StandardButton.Yes and not launch_access_setup():
+                    QMessageBox.warning(self, "Installer not found",
+                                        f"Run as root: usermod -aG {group} $USER")
             else:
                 QMessageBox.warning(self, "Device not connected",
                                     f"“{self.device}” isn't connected right now.")
@@ -4375,6 +4484,22 @@ class StatusPage(QWidget):
         head.addWidget(self.version)
         v.addLayout(head)
 
+        self.access = QFrame(objectName="Banner")
+        b = QHBoxLayout(self.access)
+        b.setContentsMargins(12, 8, 8, 8)
+        self.access_text = QLabel()
+        self.access_text.setWordWrap(True)
+        b.addWidget(self.access_text, 1)
+        self.access_fix = QPushButton()
+        self.access_fix.clicked.connect(self.fix_access)
+        b.addWidget(self.access_fix)
+        self.access_later = QPushButton("Not now", objectName="Ghost")
+        self.access_later.setToolTip("Stop offering OpenRazer (the installer still offers it)")
+        self.access_later.clicked.connect(self.dismiss_openrazer)
+        b.addWidget(self.access_later)
+        self.access.hide()
+        v.addWidget(self.access)
+
         cards = QHBoxLayout()
         cards.setSpacing(12)
 
@@ -4466,6 +4591,42 @@ class StatusPage(QWidget):
 
     def show_log(self, index):
         self.logs.setCurrentIndex(index)
+
+    def refresh_access(self, report):
+        offer = report["offer_openrazer"] and not load_gui_state().get("openrazer_dismissed")
+        lines = []
+        if offer:
+            lines.append(
+                f"<b>Razer gear found</b> ({', '.join(report['razer'])}). OpenRazer, the "
+                "open-source Razer driver for lighting, DPI, polling rate and battery "
+                "(Polychromatic, RazerGenie), isn't installed. TuxSwitch works without it.")
+        for group in report["missing"]:
+            why = ("OpenRazer only works" if group == openrazer_group()
+                   else "Recording keys and learning layouts only work")
+            lines.append(f"{why} if you are in the <tt>{group}</tt> group.")
+        if report["relogin"]:
+            lines.append("Log out and back in to finish: you were added to "
+                         + ", ".join(f"<tt>{g}</tt>" for g in report["relogin"]) + ".")
+        if not lines:
+            self.access.hide()
+            return
+        self.access_text.setText("<br>".join(lines))
+        self.access_fix.setText("Install OpenRazer…" if offer else "Fix groups…")
+        self.access_fix.setVisible(offer or bool(report["missing"]))
+        self.access_later.setVisible(offer)
+        self.access_offer = offer
+        self.access.show()
+
+    def fix_access(self):
+        # Clicking the button is the yes, so the installer doesn't ask again
+        # (the package manager and sudo still do).
+        args = ("--openrazer",) if getattr(self, "access_offer", False) else ()
+        self.win.notify("the setup opened in a terminal window" if launch_access_setup(*args)
+                        else f"install.sh is missing from {SCRIPT_DIR}")
+
+    def dismiss_openrazer(self):
+        save_gui_state({"openrazer_dismissed": True})
+        self.win.update_access_hint()
 
     def refresh(self, status):
         active = systemctl("is-active", SERVICE, check_output=True)
@@ -4634,12 +4795,25 @@ class MainWindow(QMainWindow):
         self.refresh_status()
         self.fill_devices()
         self.warn_about_other_configs()
+        report = self.update_access_hint()
+        if report["offer_openrazer"] and not load_gui_state().get("openrazer_dismissed"):
+            self.notify("Razer gear found: OpenRazer can be installed from the Status page")
+        elif report["missing"]:
+            self.notify("Not every input device is readable: see the Status page to fix it")
         self.timer = QTimer(self, interval=3000, timeout=self.refresh_status)
         self.timer.start()
 
     def notify(self, message):
         if message:
             self.statusBar().showMessage(message, 12000)
+
+    def update_access_hint(self):
+        """Mark the Status entry while device access needs something done."""
+        report = access_report()
+        offer = report["offer_openrazer"] and not load_gui_state().get("openrazer_dismissed")
+        self.nav.item(1).setText("Status  ●" if offer or report["missing"] else "Status")
+        self.status_page.refresh_access(report)
+        return report
 
     # sidebar --------------------------------------------------------------
     def refresh_status(self):
@@ -4661,6 +4835,7 @@ class MainWindow(QMainWindow):
             self.watcher.ensure()
         if self.center.currentWidget() is self.status_page:
             self.status_page.refresh(status)
+            self.update_access_hint()
 
     def device_text(self, device):
         live = self.status_cache.get(device)
